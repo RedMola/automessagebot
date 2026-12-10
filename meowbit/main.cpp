@@ -70,9 +70,11 @@ const int BTN_DOWN = 5;   // PA5
 const int BTN_LEFT = 7;   // PA7
 const int BTN_MENU = 15;  // PC15
 
-// 0xC8 = MX|MY|MV, the usual landscape orientation for 160x128 ST7735 panels.
-// Change this if the picture comes out mirrored or rotated.
-const uint8_t kMadctl = 0xC8;
+// 0x80 matches the Meowbit bootloader's own panel setup (see screen.c in
+// the uf2 bootloader). With this value the column address range is the
+// 128 side of the panel and the row address range is the 160 side, so a
+// window's x range goes to RASET and its y range to CASET.
+const uint8_t kMadctl = 0x80;
 
 const int kOffsetX = (160 - abe::Machine::kScreenW) / 2;
 const int kOffsetY = (128 - abe::Machine::kScreenH) / 2;
@@ -180,13 +182,26 @@ void spiSend(uint8_t value) {
   (void)*(volatile uint8_t*)&reg(SPI_DR);
 }
 
-void tftCommand(uint8_t cmd) {
+// One command followed by its parameters, the way the bootloader's
+// sendCmd does it. CS stays low for the whole command and its parameters.
+void tftCommand(uint8_t cmd, const uint8_t* params = nullptr, int count = 0) {
+  pinLow(GPIOB, PIN_TFT_CS);
   pinLow(GPIOA, PIN_TFT_DC);
   spiSend(cmd);
   pinHigh(GPIOA, PIN_TFT_DC);
+  for (int i = 0; i < count; i++) spiSend(params[i]);
+  pinHigh(GPIOB, PIN_TFT_CS);
 }
 
 void tftData(uint8_t value) { spiSend(value); }
+
+// RAM write data stays selected (CS low, DC high) for one window.
+void tftDataBegin() {
+  pinLow(GPIOB, PIN_TFT_CS);
+  pinHigh(GPIOA, PIN_TFT_DC);
+}
+
+void tftDataEnd() { pinHigh(GPIOB, PIN_TFT_CS); }
 
 void tftInit() {
   pinLow(GPIOB, PIN_TFT_RST);
@@ -195,60 +210,45 @@ void tftInit() {
   delay(200000);
 
   tftCommand(0x01);  // software reset
-  delay(200000);
+  delay(1000000);
   tftCommand(0x11);  // sleep out
-  delay(200000);
+  delay(1000000);
 
-  tftCommand(0xB1);  // frame rate
-  tftData(0x01);
-  tftData(0x2C);
-  tftData(0x2D);
-
-  tftCommand(0xC0);  // power control
-  tftData(0x05);
-  tftCommand(0xC2);
-  tftData(0x02);
-  tftData(0x02);
-  tftCommand(0xC4);
-  tftData(0x8C);
-  tftData(0x8A);
-  tftCommand(0xC5);
-  tftData(0x0A);
-  tftData(0x8C);
-  tftCommand(0xC6);
-  tftData(0x0F);
+  { const uint8_t p[] = {0x01, 0x2C, 0x2D}; tftCommand(0xB1, p, 3); }
+  { const uint8_t p[] = {0x03}; tftCommand(0xB4, p, 1); }
+  { const uint8_t p[] = {0xA2, 0x02, 0x84}; tftCommand(0xC0, p, 3); }
+  { const uint8_t p[] = {0xC5}; tftCommand(0xC1, p, 1); }
+  { const uint8_t p[] = {0x0A, 0x00}; tftCommand(0xC2, p, 2); }
+  { const uint8_t p[] = {0x8A, 0x2A}; tftCommand(0xC3, p, 2); }
+  { const uint8_t p[] = {0x8C, 0x8A}; tftCommand(0xC4, p, 2); }
+  { const uint8_t p[] = {0x0E}; tftCommand(0xC5, p, 1); }
 
   tftCommand(0x20);  // no inversion
-  tftCommand(0x36);  // memory access control
-  tftData(kMadctl);
-  tftCommand(0x3A);  // 16 bits per pixel
-  tftData(0x05);
+  { const uint8_t p[] = {kMadctl}; tftCommand(0x36, p, 1); }
+  { const uint8_t p[] = {0x05}; tftCommand(0x3A, p, 1); }
 
-  tftCommand(0xE0);
   const uint8_t gammaP[] = {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29,
                             0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};
-  for (uint8_t v : gammaP) tftData(v);
-  tftCommand(0xE1);
+  tftCommand(0xE0, gammaP, 16);
   const uint8_t gammaN[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29,
                             0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};
-  for (uint8_t v : gammaN) tftData(v);
+  tftCommand(0xE1, gammaN, 16);
 
   tftCommand(0x29);  // display on
   pinHigh(GPIOB, PIN_TFT_BL);
 }
 
 void tftWindow(int x, int y, int w, int h) {
-  tftCommand(0x2A);
-  tftData(0);
-  tftData((uint8_t)x);
-  tftData(0);
-  tftData((uint8_t)(x + w - 1));
-  tftCommand(0x2B);
-  tftData(0);
-  tftData((uint8_t)y);
-  tftData(0);
-  tftData((uint8_t)(y + h - 1));
-  tftCommand(0x2C);
+  // With MADCTL 0x80, as in the bootloader's setAddrWindow, CASET carries
+  // the y range (0..127 side) and RASET carries the x range (0..159 side).
+  // After CASET + RASET the write pointer is at the window origin, and
+  // pixels advance along y first, then x. So RAMWR data must be sent
+  // with y fastest.
+  const uint8_t caset[] = {0, (uint8_t)y, 0, (uint8_t)(y + h - 1)};
+  const uint8_t rset[] = {0, (uint8_t)x, 0, (uint8_t)(x + w - 1)};
+  tftCommand(0x2A, caset, 4);  // CASET: columns = window y range
+  tftCommand(0x2B, rset, 4);   // RASET: rows = window x range
+  tftCommand(0x2C);            // RAMWR
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +325,9 @@ void sendColour(uint16_t colour) {
 
 void fillRect(int x, int y, int w, int h, uint16_t colour) {
   tftWindow(x, y, w, h);
+  tftDataBegin();
   for (int i = 0; i < w * h; i++) sendColour(colour);
+  tftDataEnd();
 }
 
 // Push only the 8 pixel bands that changed since the last frame.
@@ -336,11 +338,13 @@ void drawFrame(const abe::Machine& machine) {
     uint8_t* lastRow = gLastPages + page * abe::Machine::kScreenW;
     if (gLastValid && memcmp(row, lastRow, abe::Machine::kScreenW) == 0) continue;
     tftWindow(kOffsetX, kOffsetY + page * 8, abe::Machine::kScreenW, 8);
-    for (int bit = 0; bit < 8; bit++) {
-      for (int x = 0; x < abe::Machine::kScreenW; x++) {
+    tftDataBegin();
+    for (int x = 0; x < abe::Machine::kScreenW; x++) {
+      for (int bit = 0; bit < 8; bit++) {
         sendColour(((row[x] >> bit) & 1) ? 0xFFFF : 0x0000);
       }
     }
+    tftDataEnd();
     memcpy(lastRow, row, abe::Machine::kScreenW);
   }
   gLastValid = true;

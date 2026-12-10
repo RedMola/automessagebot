@@ -46,30 +46,30 @@ void spiByte(uint8_t value) {
   (void)*(volatile uint8_t*)&reg(SPI2 + 0x0C);
 }
 
-void cmd(uint8_t value) {
+// One command plus its parameters with CS low, like the bootloader.
+void cmd(uint8_t value, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0,
+         uint8_t d = 0, int n = 0) {
+  pinLow(GPIOB, PIN_TFT_CS);
   pinLow(GPIOA, PIN_TFT_DC);
   spiByte(value);
   pinHigh(GPIOA, PIN_TFT_DC);
+  uint8_t params[4] = {a, b, c, d};
+  for (int i = 0; i < n; i++) spiByte(params[i]);
+  pinHigh(GPIOB, PIN_TFT_CS);
 }
 
-void data(uint8_t value) { spiByte(value); }
-
 void fill(uint16_t colour) {
-  cmd(0x2A);
-  data(0);
-  data(0);
-  data(0);
-  data(159);
-  cmd(0x2B);
-  data(0);
-  data(0);
-  data(0);
-  data(127);
+  // CASET = y range (0..127), RASET = x range (0..159) with MADCTL 0x80.
+  cmd(0x2A, 0, 0, 0, 127, 4);
+  cmd(0x2B, 0, 0, 0, 159, 4);
   cmd(0x2C);
+  pinLow(GPIOB, PIN_TFT_CS);
+  pinHigh(GPIOA, PIN_TFT_DC);
   for (int i = 0; i < 160 * 128; i++) {
     spiByte((uint8_t)(colour >> 8));
     spiByte((uint8_t)colour);
   }
+  pinHigh(GPIOB, PIN_TFT_CS);
 }
 
 }  // namespace
@@ -114,13 +114,11 @@ int main() {
   spin(200000);
 
   cmd(0x01);  // reset
-  spin(200000);
+  spin(1000000);
   cmd(0x11);  // sleep out
-  spin(200000);
-  cmd(0x3A);  // 16 bits per pixel
-  data(0x05);
-  cmd(0x36);  // memory access control
-  data(0xC8);
+  spin(1000000);
+  cmd(0x3A, 0x05, 0, 0, 0, 1);  // 16 bits per pixel
+  cmd(0x36, 0x80, 0, 0, 0, 1);  // MADCTL, as in the bootloader
   cmd(0x29);  // display on
 
   // Step 3: red, green, blue.
