@@ -105,7 +105,8 @@ int main() {
   pinHigh(GPIOA, PIN_TFT_DC);
 
   reg(RCC + 0x40) |= 1u << 14;  // SPI2 clock
-  reg(SPI2 + 0x00) = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 3);
+  // Mode 3 (CPOL=1, CPHA=1), like the bootloader.
+  reg(SPI2 + 0x00) = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 3) | (1u << 1) | (1u << 0);
   reg(SPI2 + 0x00) |= 1u << 6;  // SPI on
 
   pinLow(GPIOB, PIN_TFT_RST);

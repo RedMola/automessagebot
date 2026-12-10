@@ -164,8 +164,9 @@ void spiInit() {
 
   reg(RCC_APB1ENR) |= 1u << 14;  // SPI2
 
-  // Master, software slave select, mode 0, 8 bit, clock = APB1 / 4 (10.5 MHz).
-  reg(SPI_CR1) = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 3);
+  // Master, software slave select, mode 3, 8 bit, clock = APB1 / 4.
+  // Mode 3 matches the bootloader's panel setup (CPOL=1, CPHA=1).
+  reg(SPI_CR1) = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 3) | (1u << 1) | (1u << 0);
   reg(SPI_CR1) |= 1u << 6;
 }
 
