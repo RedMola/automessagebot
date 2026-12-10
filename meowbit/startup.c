@@ -28,15 +28,15 @@ void (*const g_vectors[16])(void) = {
 };
 
 void* memcpy(void* dst, const void* src, unsigned len) {
-  uint8_t* d = (uint8_t*)dst;
-  const uint8_t* s = (const uint8_t*)src;
+  volatile uint8_t* d = (volatile uint8_t*)dst;
+  const volatile uint8_t* s = (const volatile uint8_t*)src;
   while (len--) *d++ = *s++;
   return dst;
 }
 
 void* memmove(void* dst, const void* src, unsigned len) {
-  uint8_t* d = (uint8_t*)dst;
-  const uint8_t* s = (const uint8_t*)src;
+  volatile uint8_t* d = (volatile uint8_t*)dst;
+  const volatile uint8_t* s = (const volatile uint8_t*)src;
   if (d < s) {
     while (len--) *d++ = *s++;
   } else {
@@ -48,7 +48,7 @@ void* memmove(void* dst, const void* src, unsigned len) {
 }
 
 void* memset(void* dst, int value, unsigned len) {
-  uint8_t* d = (uint8_t*)dst;
+  volatile uint8_t* d = (volatile uint8_t*)dst;
   while (len--) *d++ = (uint8_t)value;
   return dst;
 }
