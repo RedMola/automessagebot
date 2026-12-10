@@ -1,0 +1,374 @@
+// Arduboy emulator firmware for the Meowbit (STM32F401RE + ST7735 160x128).
+//
+// The game ROM is built into the firmware (see tools/embed_rom.py), so no SD
+// card is needed. The 128x64 Arduboy picture is shown centred on the panel.
+#include <stdint.h>
+#include <string.h>
+
+#include "../src/machine.h"
+#include "rom_data.h"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Registers
+// ---------------------------------------------------------------------------
+
+struct Reg {
+  volatile uint32_t MODER, OTYPER, OSPEEDR, PUPDR, IDR, ODR, BSRR, LCKR, AFR[2];
+};
+
+volatile uint32_t& reg(uint32_t addr) { return *(volatile uint32_t*)addr; }
+
+const uint32_t RCC_BASE = 0x40023800;
+const uint32_t GPIOA_BASE = 0x40020000;
+const uint32_t GPIOB_BASE = 0x40020400;
+const uint32_t GPIOC_BASE = 0x40020800;
+const uint32_t SPI2_BASE = 0x40003800;
+
+Reg& GPIOA = *(Reg*)GPIOA_BASE;
+Reg& GPIOB = *(Reg*)GPIOB_BASE;
+Reg& GPIOC = *(Reg*)GPIOC_BASE;
+
+const uint32_t FLASH_ACR = 0x40023C00;
+const uint32_t RCC_CR = RCC_BASE + 0x00;
+const uint32_t RCC_PLLCFGR = RCC_BASE + 0x04;
+const uint32_t RCC_CFGR = RCC_BASE + 0x08;
+const uint32_t RCC_AHB1ENR = RCC_BASE + 0x30;
+const uint32_t RCC_APB1ENR = RCC_BASE + 0x40;
+
+const uint32_t SPI_CR1 = SPI2_BASE + 0x00;
+const uint32_t SPI_SR = SPI2_BASE + 0x08;
+const uint32_t SPI_DR = SPI2_BASE + 0x0C;
+
+// Pins (Meowbit v1.2 schematic).
+const int PIN_TFT_CS = 12;   // PB12
+const int PIN_TFT_DC = 8;    // PA8
+const int PIN_TFT_RST = 10;  // PB10
+const int PIN_TFT_BL = 3;    // PB3
+
+const int BTN_A = 9;      // PB9
+const int BTN_RIGHT = 2;  // PB2
+const int BTN_B = 3;      // PC3
+const int BTN_UP = 6;     // PA6
+const int BTN_DOWN = 5;   // PA5
+const int BTN_LEFT = 7;   // PA7
+const int BTN_MENU = 15;  // PC15
+
+// 0xC8 = MX|MY|MV, the usual landscape orientation for 160x128 ST7735 panels.
+// Change this if the picture comes out mirrored or rotated.
+const uint8_t kMadctl = 0xC8;
+
+const int kOffsetX = (160 - abe::Machine::kScreenW) / 2;
+const int kOffsetY = (128 - abe::Machine::kScreenH) / 2;
+
+// 84 MHz / 60 fps.
+const uint32_t kFrameBudget = 1400000;
+
+// ---------------------------------------------------------------------------
+// Cycle counter (DWT), used for frame timing
+// ---------------------------------------------------------------------------
+
+const uint32_t DEMCR = 0xE000EDFC;
+const uint32_t DWT_CTRL = 0xE0001000;
+const uint32_t DWT_CYCCNT = 0xE0001004;
+
+void cycleCounterInit() {
+  reg(DEMCR) |= 1u << 24;
+  reg(DWT_CYCCNT) = 0;
+  reg(DWT_CTRL) |= 1u;
+}
+
+uint32_t nowCycles() { return reg(DWT_CYCCNT); }
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+void delay(volatile uint32_t count) {
+  while (count--) {
+  }
+}
+
+void setMode(Reg& port, int pin, uint32_t mode) {
+  port.MODER = (port.MODER & ~(3u << (pin * 2))) | (mode << (pin * 2));
+}
+
+void setAltFunc(Reg& port, int pin, uint32_t af) {
+  const int shift = (pin & 7) * 4;
+  port.AFR[pin >> 3] = (port.AFR[pin >> 3] & ~(0xFu << shift)) | (af << shift);
+}
+
+void setPullUp(Reg& port, int pin) {
+  port.PUPDR = (port.PUPDR & ~(3u << (pin * 2))) | (1u << (pin * 2));
+}
+
+void pinHigh(Reg& port, int pin) { port.BSRR = 1u << pin; }
+void pinLow(Reg& port, int pin) { port.BSRR = 1u << (pin + 16); }
+
+// ---------------------------------------------------------------------------
+// Clocks: HSI 16 MHz -> PLL -> 84 MHz system clock, 42 MHz APB1
+// ---------------------------------------------------------------------------
+
+void clockInit() {
+  reg(RCC_CR) |= 1u << 16;  // HSE off, HSI on
+  reg(RCC_CR) |= 1u;        // HSI on
+  while (!(reg(RCC_CR) & (1u << 1))) {
+  }
+  // 2 wait states plus the caches, needed above 60 MHz.
+  reg(FLASH_ACR) = 2u | (1u << 8) | (1u << 9) | (1u << 10);
+  // PLL from HSI: PLLM = 16, PLLN = 336, PLLP = 4 (84 MHz), PLLQ = 7.
+  reg(RCC_PLLCFGR) = 16u | (336u << 6) | (1u << 16) | (7u << 24);
+  reg(RCC_CR) |= 1u << 24;  // PLL on
+  while (!(reg(RCC_CR) & (1u << 25))) {
+  }
+  // AHB /1, APB1 /2, APB2 /1, PLL as source.
+  reg(RCC_CFGR) = (4u << 8) | (2u << 0);
+  while (((reg(RCC_CFGR) >> 2) & 3u) != 2u) {
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SPI2 and the ST7735 panel
+// ---------------------------------------------------------------------------
+
+void spiInit() {
+  GPIOB.MODER = (GPIOB.MODER & ~((3u << (13 * 2)) | (3u << (15 * 2)))) |
+                (2u << (13 * 2)) | (2u << (15 * 2));
+  setAltFunc(GPIOB, 13, 5);
+  setAltFunc(GPIOB, 15, 5);
+
+  setMode(GPIOB, PIN_TFT_CS, 1);
+  setMode(GPIOB, PIN_TFT_RST, 1);
+  setMode(GPIOB, PIN_TFT_BL, 1);
+  setMode(GPIOA, PIN_TFT_DC, 1);
+  pinHigh(GPIOB, PIN_TFT_CS);
+  pinHigh(GPIOA, PIN_TFT_DC);
+
+  reg(RCC_APB1ENR) |= 1u << 14;  // SPI2
+
+  // Master, software slave select, mode 0, 8 bit, clock = APB1 / 4 (10.5 MHz).
+  reg(SPI_CR1) = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 3);
+  reg(SPI_CR1) |= 1u << 6;
+}
+
+void spiWait() {
+  while (!(reg(SPI_SR) & (1u << 1))) {
+  }
+}
+
+void spiSend(uint8_t value) {
+  spiWait();
+  *(volatile uint8_t*)&reg(SPI_DR) = value;
+  while (!(reg(SPI_SR) & (1u << 0))) {
+  }
+  (void)*(volatile uint8_t*)&reg(SPI_DR);
+}
+
+void tftCommand(uint8_t cmd) {
+  pinLow(GPIOA, PIN_TFT_DC);
+  spiSend(cmd);
+  pinHigh(GPIOA, PIN_TFT_DC);
+}
+
+void tftData(uint8_t value) { spiSend(value); }
+
+void tftInit() {
+  pinLow(GPIOB, PIN_TFT_RST);
+  delay(200000);
+  pinHigh(GPIOB, PIN_TFT_RST);
+  delay(200000);
+
+  tftCommand(0x01);  // software reset
+  delay(200000);
+  tftCommand(0x11);  // sleep out
+  delay(200000);
+
+  tftCommand(0xB1);  // frame rate
+  tftData(0x01);
+  tftData(0x2C);
+  tftData(0x2D);
+
+  tftCommand(0xC0);  // power control
+  tftData(0x05);
+  tftCommand(0xC2);
+  tftData(0x02);
+  tftData(0x02);
+  tftCommand(0xC4);
+  tftData(0x8C);
+  tftData(0x8A);
+  tftCommand(0xC5);
+  tftData(0x0A);
+  tftData(0x8C);
+  tftCommand(0xC6);
+  tftData(0x0F);
+
+  tftCommand(0x20);  // no inversion
+  tftCommand(0x36);  // memory access control
+  tftData(kMadctl);
+  tftCommand(0x3A);  // 16 bits per pixel
+  tftData(0x05);
+
+  tftCommand(0xE0);
+  const uint8_t gammaP[] = {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29,
+                            0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};
+  for (uint8_t v : gammaP) tftData(v);
+  tftCommand(0xE1);
+  const uint8_t gammaN[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29,
+                            0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};
+  for (uint8_t v : gammaN) tftData(v);
+
+  tftCommand(0x29);  // display on
+  pinHigh(GPIOB, PIN_TFT_BL);
+}
+
+void tftWindow(int x, int y, int w, int h) {
+  tftCommand(0x2A);
+  tftData(0);
+  tftData((uint8_t)x);
+  tftData(0);
+  tftData((uint8_t)(x + w - 1));
+  tftCommand(0x2B);
+  tftData(0);
+  tftData((uint8_t)y);
+  tftData(0);
+  tftData((uint8_t)(y + h - 1));
+  tftCommand(0x2C);
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+uint8_t readButtons() {
+  const uint32_t a = GPIOA.IDR, b = GPIOB.IDR, c = GPIOC.IDR;
+  uint8_t mask = 0;
+  if (!((a >> BTN_UP) & 1)) mask |= abe::BTN_UP;
+  if (!((a >> BTN_DOWN) & 1)) mask |= abe::BTN_DOWN;
+  if (!((a >> BTN_LEFT) & 1)) mask |= abe::BTN_LEFT;
+  if (!((b >> BTN_RIGHT) & 1)) mask |= abe::BTN_RIGHT;
+  if (!((b >> BTN_A) & 1)) mask |= abe::BTN_A;
+  if (!((c >> BTN_B) & 1)) mask |= abe::BTN_B;
+  return mask;
+}
+
+bool menuPressed() { return !((GPIOC.IDR >> BTN_MENU) & 1); }
+
+// ---------------------------------------------------------------------------
+// Frame output
+// ---------------------------------------------------------------------------
+
+uint8_t gPages[abe::Machine::kPageBytes];
+uint8_t gLastPages[abe::Machine::kPageBytes];
+bool gLastValid = false;
+
+void sendColour(uint16_t colour) {
+  spiSend((uint8_t)(colour >> 8));
+  spiSend((uint8_t)colour);
+}
+
+void fillRect(int x, int y, int w, int h, uint16_t colour) {
+  tftWindow(x, y, w, h);
+  for (int i = 0; i < w * h; i++) sendColour(colour);
+}
+
+// Push only the 8 pixel bands that changed since the last frame.
+void drawFrame(const abe::Machine& machine) {
+  machine.renderPages(gPages);
+  for (int page = 0; page < 8; page++) {
+    const uint8_t* row = gPages + page * abe::Machine::kScreenW;
+    uint8_t* lastRow = gLastPages + page * abe::Machine::kScreenW;
+    if (gLastValid && memcmp(row, lastRow, abe::Machine::kScreenW) == 0) continue;
+    tftWindow(kOffsetX, kOffsetY + page * 8, abe::Machine::kScreenW, 8);
+    for (int bit = 0; bit < 8; bit++) {
+      for (int x = 0; x < abe::Machine::kScreenW; x++) {
+        sendColour(((row[x] >> bit) & 1) ? 0xFFFF : 0x0000);
+      }
+    }
+    memcpy(lastRow, row, abe::Machine::kScreenW);
+  }
+  gLastValid = true;
+}
+
+// Shown for a moment at power on. It tells you if the panel is rotated or
+// mirrored: red top left, green top right, blue bottom left, white bottom
+// right, yellow bar on top and cyan bar on the left.
+void drawOrientationTest() {
+  fillRect(0, 0, 160, 128, 0x0000);
+  fillRect(0, 0, 160, 4, 0xFFE0);
+  fillRect(0, 0, 4, 128, 0x07FF);
+  fillRect(0, 0, 32, 24, 0xF800);
+  fillRect(128, 0, 32, 24, 0x07E0);
+  fillRect(0, 104, 32, 24, 0x001F);
+  fillRect(128, 104, 32, 24, 0xFFFF);
+}
+
+void waitCycles(uint32_t cycles) {
+  const uint32_t start = nowCycles();
+  while (nowCycles() - start < cycles) {
+  }
+}
+
+}  // namespace
+
+int main() {
+  clockInit();
+
+  reg(RCC_AHB1ENR) |= (1u << 0) | (1u << 1) | (1u << 2);  // GPIOA, B, C
+  delay(1000);
+
+  setMode(GPIOA, BTN_UP, 0);
+  setMode(GPIOA, BTN_DOWN, 0);
+  setMode(GPIOA, BTN_LEFT, 0);
+  setPullUp(GPIOA, BTN_UP);
+  setPullUp(GPIOA, BTN_DOWN);
+  setPullUp(GPIOA, BTN_LEFT);
+
+  setMode(GPIOB, BTN_A, 0);
+  setMode(GPIOB, BTN_RIGHT, 0);
+  setPullUp(GPIOB, BTN_A);
+  setPullUp(GPIOB, BTN_RIGHT);
+
+  setMode(GPIOC, BTN_B, 0);
+  setMode(GPIOC, BTN_MENU, 0);
+  setPullUp(GPIOC, BTN_B);
+  setPullUp(GPIOC, BTN_MENU);
+
+  spiInit();
+  tftInit();
+  cycleCounterInit();
+
+  drawOrientationTest();
+  waitCycles(84u * 1000 * 1200 / 1000);  // about 1.2 s
+  fillRect(0, 0, 160, 128, 0x0000);
+
+  static abe::Machine machine;
+  machine.setFlash(arduboy_rom, ARDUBOY_ROM_SIZE);
+  machine.reset();
+
+  const uint32_t kCyclesPerFrame = 266667;  // 16 MHz / 60 fps
+  int drawDiv = 1;  // push the screen on 1 of every drawDiv frames
+  int drawCount = 0;
+  for (;;) {
+    const uint32_t frameStart = nowCycles();
+    machine.setButtons(readButtons());
+    machine.runCycles(kCyclesPerFrame);
+    const uint32_t emulated = nowCycles() - frameStart;
+
+    // The AVR core cannot always run at 60 fps. When a frame takes too long,
+    // draw less often so the SPI transfer does not add more delay.
+    if (emulated > 2 * kFrameBudget) drawDiv = 3;
+    else if (emulated > kFrameBudget) drawDiv = 2;
+    else drawDiv = 1;
+
+    if (++drawCount >= drawDiv) {
+      drawCount = 0;
+      drawFrame(machine);
+    }
+    if (menuPressed()) {  // MENU restarts the game
+      machine.reset();
+      gLastValid = false;
+      waitCycles(kFrameBudget * 10);
+    }
+  }
+}
