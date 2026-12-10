@@ -1,4 +1,5 @@
 build/
 meowbit/build/
 meowbit/*.bin
+meowbit/*.uf2
 __pycache__/

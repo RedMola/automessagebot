@@ -53,7 +53,7 @@ ZIP을 풀지 못하므로, 먼저 HEX로 내보낸 뒤 넣으세요. 대부분�
 
 ### 브라우저 도구 (컴파일 없이)
 
-`web/index.html`을 열고 게임 파일을 넣으면 바로 굽는 `.bin`이 나옵니다.
+`web/index.html`을 열고 게임 파일을 넣으면 바로 굽는 `.uf2`가 나옵니다.
 게임은 펌웨어 안의 고정된 ROM 자리(`meowbit/rom_slot.h`)에 들어갑니다.
 
 ```sh
@@ -67,8 +67,9 @@ python3 -m http.server -d web 8000
 같은 일을 명령줄에서 하려면:
 
 ```sh
-make -C meowbit                     # 게임 없는 펌웨어
-python3 tools/patch_rom.py game.hex meowbit/build/arduboy-meowbit.bin
+make -C meowbit                                  # 게임 없는 펌웨어
+python3 tools/patch_rom.py game.hex arduboy-meowbit.bin
+python3 tools/bin2uf2.py arduboy-meowbit.bin arduboy.uf2
 ```
 
 ## Meowbit 펌웨어 빌드
@@ -77,16 +78,20 @@ arm-none-eabi-gcc(10 이상)와 python3가 필요합니다.
 
 ```sh
 make -C meowbit ROM=game.hex
-# 결과: meowbit/build/arduboy-meowbit.bin
+# 결과: meowbit/build/arduboy-meowbit.uf2 (굽는 파일)
+#       meowbit/build/arduboy-meowbit.bin, .elf
 ```
 
 굽는 방법:
 
-- `pyocd flash -t stm32f401re meowbit/build/arduboy-meowbit.bin`
-- 또는 Meowbit를 USB로 연결해 나오는 드라이브(`/media/<user>/ARCADE`)에
-  `.bin`을 복사합니다. 파일 이름은 `arduboy.bin`처럼 바꿔도 됩니다.
+- Meowbit를 USB로 연결하고 리셋 버튼을 누르면 드라이브(`ARCADE-F4`)가
+  나타납니다. 그 드라이브에 만든 `.uf2` 파일을 복사합니다.
+- **Meowbit 부트로더는 `.uf2`만 받습니다. `.bin`을 복사해도 인식하지
+  않습니다.**
+- 디버거가 있으면 `pyocd flash -t stm32f401re meowbit/build/arduboy-meowbit.elf`
 
-데모 ROM으로 바로 빌드하려면 `make -C meowbit` (기본값 `roms/demo.hex`).
+펌웨어는 0x08010000에 둡니다. 앞쪽 64KB는 부트로더 자리라서, 그 곳에
+굽으면 드라이브가 사라집니다.
 
 ## 소리
 

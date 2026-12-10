@@ -2,7 +2,9 @@
 ENTRY(Reset_Handler)
 
 MEMORY {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 512K
+  /* The Meowbit bootloader owns the first 64 KiB, so the app starts at
+     0x08010000. Its .uf2 files use that address too. */
+  FLASH (rx)  : ORIGIN = 0x08010000, LENGTH = 448K
   RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 96K
 }
 

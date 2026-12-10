@@ -99,9 +99,9 @@
   <div class="card">
     <div class="dim">Meowbit에 넣는 방법</div>
     <ul>
-      <li>Meowbit를 USB로 연결합니다.</li>
-      <li>나오는 드라이브에 내려받은 <code>.bin</code> 파일을 복사합니다.</li>
-      <li>또는 <code>pyocd flash -t stm32f401re 파일.bin</code></li>
+      <li>Meowbit를 USB로 연결하고 리셋 버튼을 누릅니다.</li>
+      <li>드라이브(<code>ARCADE-F4</code>)가 나타나면 내려받은 <code>.uf2</code>를 복사합니다.</li>
+      <li>Meowbit 부트로더는 <code>.uf2</code>만 받습니다. <code>.bin</code>은 인식하지 않습니다.</li>
       <li>부팅 후 약 1.2초는 색 확인 화면이 나옵니다.</li>
     </ul>
   </div>
@@ -208,8 +208,23 @@ function fromArduboy(bytes) {
   return { rom, size };
 }
 
+function hasMagic(bytes) {
+  for (let i = 0; i + MAGIC.length <= bytes.length; i++) {
+    let hit = true;
+    for (let j = 0; j < MAGIC.length; j++) {
+      if (bytes[i + j] !== MAGIC[j]) { hit = false; break; }
+    }
+    if (hit) return true;
+  }
+  return false;
+}
+
 function fromBin(bytes) {
-  if (bytes.length > ROM_SIZE) throw new Error('파일이 32KB보다 큽니다.');
+  // A ready firmware already has the ROM inside: hand it back unchanged.
+  if (bytes.length > ROM_SIZE && hasMagic(bytes)) return { firmware: bytes };
+  if (bytes.length > ROM_SIZE) {
+    throw new Error('파일이 32KB보다 큽니다. 게임 HEX 파일을 넣거나, 이미 만든 펌웨어 .bin을 넣으세요.');
+  }
   const rom = new Uint8Array(ROM_SIZE).fill(0xff);
   rom.set(bytes);
   return { rom, size: bytes.length };
@@ -242,6 +257,33 @@ function patch(rom) {
   return fw;
 }
 
+// The Meowbit bootloader only flashes .uf2 files. Its apps start at 0x08010000
+// and use KittenBot's family value.
+const UF2_BASE = 0x08010000;
+const UF2_FAMILY = 0x57755a57;
+
+function toUf2(bytes) {
+  const perBlock = 256;
+  const count = Math.ceil(bytes.length / perBlock);
+  const out = new Uint8Array(count * 512);
+  const view = new DataView(out.buffer);
+  for (let index = 0; index < count; index++) {
+    const at = index * 512;
+    const chunk = bytes.subarray(index * perBlock, (index + 1) * perBlock);
+    view.setUint32(at + 0, 0x0a324655, true);
+    view.setUint32(at + 4, 0x9e5d5157, true);
+    view.setUint32(at + 8, 0x00002000, true);  // family id is present
+    view.setUint32(at + 12, UF2_BASE + index * perBlock, true);
+    view.setUint32(at + 16, chunk.length, true);
+    view.setUint32(at + 20, index, true);
+    view.setUint32(at + 24, count, true);
+    view.setUint32(at + 28, UF2_FAMILY, true);
+    out.set(chunk, at + 32);
+    view.setUint32(at + 508, 0x0ab16f30, true);
+  }
+  return out;
+}
+
 function offer(fw, name) {
   if (lastUrl) URL.revokeObjectURL(lastUrl);
   lastUrl = URL.createObjectURL(new Blob([fw], { type: 'application/octet-stream' }));
@@ -259,11 +301,18 @@ async function handleFile(file) {
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const rom = readRom(file.name, bytes);
+    const base = file.name.replace(/\.[^.]+$/, '');
+    if (rom.firmware) {
+      const uf2 = toUf2(rom.firmware);
+      offer(uf2, base + '.uf2');
+      show(file.name + '은(는) 이미 게임이 들어 있는 펌웨어입니다. .uf2로 바꿔 내려받습니다.', 'ok');
+      return;
+    }
     if (rom.size === 0) throw new Error('게임 내용이 비어 있습니다.');
     const fw = patch(rom);
-    const base = file.name.replace(/\.[^.]+$/, '');
-    offer(fw, base + '-meowbit.bin');
-    show(file.name + ' → ' + base + '-meowbit.bin (' + Math.round(rom.size / 1024) + ' KB 게임, 펌웨어 ' + Math.round(fw.length / 1024) + ' KB)', 'ok');
+    const uf2 = toUf2(fw);
+    offer(uf2, base + '-meowbit.uf2');
+    show(file.name + ' → ' + base + '-meowbit.uf2 (' + Math.round(rom.size / 1024) + ' KB 게임, 펌웨어 ' + Math.round(fw.length / 1024) + ' KB)', 'ok');
   } catch (err) {
     show(err.message, 'bad');
   }
