@@ -17,6 +17,7 @@ Arduboy(ATmega32u4, 128x64 OLED)를 소프트웨어로 흉내 냅니다: AVR 명
 | `tools/embed_rom.py` | ROM을 C 배열로 바꿈 |
 | `tools/ppm2png.py` | PPM 프레임을 PNG로 바꿈 |
 | `roms/` | Arduboy2로 만든 데모 ROM과 빌드 스크립트 |
+| `web/` | HEX를 펌웨어로 바꾸는 브라우저 도구 |
 | `tests/` | 코어 테스트 |
 
 ## PC에서 실행
@@ -37,6 +38,7 @@ python3 tools/ppm2png.py /tmp/frames/frame_00400.ppm /tmp/frames/demo.png
 --scale N         PPM 확대 비율
 --keys "20:UP;30:A+LEFT;40:"   프레임별 버튼 (누르고 있는 동안 유지)
 --eeprom FILE     EEPROM을 파일에서 읽고/저장
+--wav FILE        스피커 소리를 22kHz WAV로 저장
 --bench           초당 에뮬레이션 사이클 출력
 ```
 
@@ -49,8 +51,24 @@ python3 tools/ppm2png.py /tmp/frames/frame_00400.ppm /tmp/frames/demo.png
 ZIP을 풀지 못하므로, 먼저 HEX로 내보낸 뒤 넣으세요. 대부분의 배포 게임은
 이미 `game.hex`를 같이 제공합니다.
 
+### 브라우저 도구 (컴파일 없이)
+
+`web/index.html`을 열고 게임 파일을 넣으면 바로 굽는 `.bin`이 나옵니다.
+게임은 펌웨어 안의 고정된 ROM 자리(`meowbit/rom_slot.h`)에 들어갑니다.
+
 ```sh
-python3 tools/embed_rom.py game.hex meowbit/build/rom_data.h
+python3 -m http.server -d web 8000
+# 브라우저에서 http://localhost:8000
+```
+
+이 페이지는 펌웨어 템플릿(`web/arduboy-template.bin`)을 읽습니다.
+펌웨어를 다시 만들었으면 `make -C meowbit template`로 템플릿을 갱신하세요.
+
+같은 일을 명령줄에서 하려면:
+
+```sh
+make -C meowbit                     # 게임 없는 펌웨어
+python3 tools/patch_rom.py game.hex meowbit/build/arduboy-meowbit.bin
 ```
 
 ## Meowbit 펌웨어 빌드
@@ -69,6 +87,17 @@ make -C meowbit ROM=game.hex
   `.bin`을 복사합니다. 파일 이름은 `arduboy.bin`처럼 바꿔도 됩니다.
 
 데모 ROM으로 바로 빌드하려면 `make -C meowbit` (기본값 `roms/demo.hex`).
+
+## 소리
+
+Arduboy의 스피커 핀(5번 = PC6, 13번 = PC7)을 흉내 냅니다. 게임이 그 핀을
+토글하면 코어가 마지막 두 번의 간격을 기록합니다. Arduino의 `tone()`과
+ArduboyTones가 이 방식을 씁니다.
+
+Meowbit에서 그 주파수를 PB8의 패시브 부저로 냅니다(TIM4 채널 3, PWM).
+PC에서는 `--wav`로 소리를 파일로 들어 볼 수 있습니다.
+
+에뮬레이터가 실기보다 느리기 때문에 음높이는 맞지만 음의 길이는 늘어납니다.
 
 ## Meowbit에서의 속도 (계산값)
 
@@ -159,7 +188,7 @@ selfdestructmessage, Starduino, 101 Starships, Tris, Arcodia.
 
 ## 한계
 
-- 소리 없음 (부저 미구현)
+- 소리는 한 주파수씩만 냅니다 (화음 없음)
 - SD 카드 로딩 없음 (ROM은 펌웨어에 포함)
 - EEPROM은 RAM에만 있어 전원을 끄면 게임 저장이 사라짐
 - `.arduboy` ZIP 형식 미지원 (HEX로 변환 필요)

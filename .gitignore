@@ -1,3 +1,4 @@
 build/
 meowbit/build/
 meowbit/*.bin
+__pycache__/

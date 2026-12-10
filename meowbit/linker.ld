@@ -19,6 +19,13 @@ SECTIONS {
     . = ALIGN(4);
   } > FLASH
 
+  /* Game ROM slot: magic, length, 32 KiB of space. Kept in flash so a patch
+     tool can put a game into the .bin without a compiler. */
+  .rom : {
+    KEEP(*(.rom))
+    . = ALIGN(4);
+  } > FLASH
+
   _sidata = LOADADDR(.data);
   .data : {
     . = ALIGN(4);

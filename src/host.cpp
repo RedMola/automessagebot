@@ -95,6 +95,44 @@ void settleOled(abe::Machine& machine) {
   }
 }
 
+// The Arduboy speaker is sampled with a mono WAV file. The emulator is stepped
+// once per sample so the pin level is the real one, not a guess.
+const int kSampleRate = 22050;
+const uint64_t kCyclesPerSample = (uint64_t)(kCpuHz / kSampleRate + 0.5);
+
+struct Audio {
+  std::vector<int16_t> samples;
+
+  void sample(const abe::Machine& machine) {
+    samples.push_back(machine.speakerLevel() ? 8000 : -8000);
+  }
+};
+
+void writeWav(const std::string& path, const std::vector<int16_t>& samples) {
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) return;
+  const uint32_t dataBytes = (uint32_t)(samples.size() * 2);
+  const uint32_t rate = 22050;
+  fwrite("RIFF", 1, 4, f);
+  const uint32_t riffSize = 36 + dataBytes;
+  fwrite(&riffSize, 4, 1, f);
+  fwrite("WAVEfmt ", 1, 8, f);
+  const uint32_t fmtSize = 16, fmt = 1, byteRate = rate * 2;
+  const uint16_t channels = 1, bits = 16, blockAlign = 2;
+  fwrite(&fmtSize, 4, 1, f);
+  fwrite(&fmt, 4, 1, f);
+  fwrite(&channels, 2, 1, f);
+  fwrite(&rate, 4, 1, f);
+  fwrite(&byteRate, 4, 1, f);
+  fwrite(&blockAlign, 2, 1, f);
+  fwrite(&bits, 2, 1, f);
+  fwrite("data", 1, 4, f);
+  fwrite(&dataBytes, 4, 1, f);
+  fwrite(samples.data(), 1, dataBytes, f);
+  fclose(f);
+  printf("wrote %s (%u samples)\n", path.c_str(), (unsigned)samples.size());
+}
+
 void usage() {
   printf(
       "usage: arduboy-emu <rom.hex|rom.arduboy|rom.bin> [options]\n"
@@ -105,6 +143,7 @@ void usage() {
       "  --keys SPEC       button script, e.g. \"20:UP;30:UP+A;40:\"\n"
       "                    (buttons held from that frame until the next entry)\n"
       "  --eeprom FILE     load EEPROM at start, save it if the game wrote\n"
+      "  --wav FILE        write the speaker output as a 22 kHz WAV file\n"
       "  --bench SECONDS   measure emulation speed instead of running frames\n");
 }
 
@@ -121,6 +160,7 @@ int main(int argc, char** argv) {
   int scale = 1;
   std::string outDir = ".";
   std::string eepromPath;
+  std::string wavPath;
   std::string keySpec;
   std::vector<int> dumpFrames;
   double benchSeconds = 0;
@@ -132,6 +172,7 @@ int main(int argc, char** argv) {
     else if (arg == "--scale" && i + 1 < argc) scale = atoi(argv[++i]);
     else if (arg == "--keys" && i + 1 < argc) keySpec = argv[++i];
     else if (arg == "--eeprom" && i + 1 < argc) eepromPath = argv[++i];
+    else if (arg == "--wav" && i + 1 < argc) wavPath = argv[++i];
     else if (arg == "--bench" && i + 1 < argc) benchSeconds = atof(argv[++i]);
     else if (arg == "--dump" && i + 1 < argc) {
       const char* p = argv[++i];
@@ -189,13 +230,23 @@ int main(int argc, char** argv) {
 
   uint8_t running = 0;
   size_t nextKey = 0;
+  Audio audio;
   for (int frame = 0; frame <= frames; frame++) {
     while (nextKey < keys.size() && keys[nextKey].frame <= frame) {
       running = keys[nextKey].mask;
       nextKey++;
     }
     machine.setButtons(running);
-    machine.runCycles(kCyclesPerFrame);
+    if (wavPath.empty()) {
+      machine.runCycles(kCyclesPerFrame);
+    } else {
+      // One emulator step and one sample at a time, so the wave is exact.
+      const uint64_t end = machine.cycles() + kCyclesPerFrame;
+      while (machine.cycles() < end) {
+        machine.runCycles(kCyclesPerSample);
+        audio.sample(machine);
+      }
+    }
 
     for (size_t d = 0; d < dumpFrames.size(); d++) {
       if (dumpFrames[d] == frame) {
@@ -214,8 +265,11 @@ int main(int argc, char** argv) {
   machine.render(pixels);
   int lit = 0;
   for (int i = 0; i < abe::Machine::kScreenW * abe::Machine::kScreenH; i++) lit += pixels[i] ? 1 : 0;
-  printf("done: %d frames, PC=0x%04X, display=%s, lit pixels=%d\n", frames + 1,
-         machine.pc(), machine.displayOn() ? "on" : "off", lit);
+  printf("done: %d frames, PC=0x%04X, display=%s, lit pixels=%d, speaker edges=%u\n",
+         frames + 1, machine.pc(), machine.displayOn() ? "on" : "off", lit,
+         (unsigned)machine.speakerEdges());
+
+  if (!wavPath.empty()) writeWav(wavPath, audio.samples);
 
   if (!eepromPath.empty() && machine.eepromDirty()) {
     FILE* f = fopen(eepromPath.c_str(), "wb");

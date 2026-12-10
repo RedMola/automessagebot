@@ -60,6 +60,28 @@ void testFractionalMultiply() {
   check(m.peek(0x0200) == 0x00 && m.peek(0x0201) == 0x10, "MULSU 64*64 not shifted");
 }
 
+// sbi DDRC,6 ; loop: sbi PORTC,6 ; nop ; cbi PORTC,6 ; nop ; rjmp loop
+// One edge every 3 cycles is a square wave of 2.67 MHz.
+void testSpeakerEdges() {
+  const uint16_t prog[] = {0x9A3E, 0x9A46, 0x0000, 0x9846, 0x0000, 0xCFFB};
+  abe::Machine m;
+  runProgram(m, prog, sizeof(prog) / sizeof(prog[0]), 2000);
+  check(m.speakerEdges() == 500, "speaker sees both edges");
+  check(m.speakerInterval() == 3, "speaker edge spacing is 3 cycles");
+}
+
+// Timer3 in CTC mode (Arduino tone()) must raise OCF3A on the wrap tick.
+void testTimer3CompareMatch() {
+  const uint16_t prog[] = {0xE000, 0x9300, 0x0099,  // ldi r16,0 ; sts OCR3AH,r16
+                           0xE019, 0x9310, 0x0098,  // ldi r17,9 ; sts OCR3AL,r17
+                           0xE002, 0x9300, 0x0071,  // ldi r16,2 ; sts TIMSK3,r16
+                           0xE009, 0x9300, 0x0091,  // ldi r16,9 ; sts TCCR3B,r16
+                           0xCFFF};
+  abe::Machine m;
+  runProgram(m, prog, sizeof(prog) / sizeof(prog[0]), 80);
+  check((m.peek(0x38) & 0x02) != 0, "Timer3 CTC sets OCF3A");
+}
+
 void testCpcKeepsZeroFlag() {
   // cpi must clear Z, then cpc of equal bytes must not set it again.
   // The store must not run: cpc of equal bytes with Z already clear keeps Z clear.
@@ -188,6 +210,8 @@ void testDemoRom() {
 int main() {
   testMul();
   testFractionalMultiply();
+  testSpeakerEdges();
+  testTimer3CompareMatch();
   testCpcKeepsZeroFlag();
   testCallRet();
   testLpm();

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arduboy 게임 → Meowbit 펌웨어</title>
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1d2026;
+    --line: #2c3038;
+    --text: #e6e8ec;
+    --dim: #9aa1ad;
+    --accent: #4cc2ff;
+    --ok: #46d17f;
+    --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex;
+    justify-content: center;
+    padding: 32px 16px;
+  }
+  main { width: 100%; max-width: 680px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p.lead { color: var(--dim); margin: 0 0 24px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+  #drop {
+    border: 2px dashed var(--line);
+    border-radius: 12px;
+    padding: 36px 18px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  #drop.hot { border-color: var(--accent); background: #1a2630; }
+  #drop strong { display: block; font-size: 16px; margin-bottom: 6px; }
+  #drop span { color: var(--dim); }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .status { margin-top: 14px; min-height: 24px; }
+  .ok { color: var(--ok); }
+  .bad { color: var(--bad); }
+  .dim { color: var(--dim); }
+  button, a.button {
+    display: inline-block;
+    background: var(--accent);
+    color: #06222f;
+    border: 0;
+    border-radius: 8px;
+    padding: 10px 16px;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  ul { margin: 8px 0 0; padding-left: 20px; color: var(--dim); font-size: 14px; }
+  code { background: #0e1013; padding: 1px 6px; border-radius: 4px; font-size: 13px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Arduboy 게임 → Meowbit 펌웨어</h1>
+  <p class="lead">HEX 파일을 넣으면 바로 Meowbit에 복사할 수 있는 <code>.bin</code> 파일이 나옵니다.</p>
+
+  <div class="card" id="drop">
+    <strong>게임 파일을 여기에 놓으세요</strong>
+    <span>.hex · .arduboy · .bin (32KB 이하) · 또는 눌러서 고르기</span>
+    <input type="file" id="file" accept=".hex,.arduboy,.bin" class="hidden">
+  </div>
+
+  <div class="card" id="fallback">
+    <div class="status dim" id="templateStatus">펌웨어를 불러오는 중…</div>
+    <div id="templatePick" class="hidden">
+      <p class="dim" style="margin:0 0 10px">펌웨어 파일을 불러오지 못했습니다. 같은 폴더의 <code>arduboy-template.bin</code>을 직접 고르세요.</p>
+      <input type="file" id="templateFile" accept=".bin">
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="status" id="status">아직 파일이 없습니다.</div>
+    <div class="row" style="margin-top:12px">
+      <a class="button hidden" id="download" download>펌웨어 내려받기</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="dim">Meowbit에 넣는 방법</div>
+    <ul>
+      <li>Meowbit를 USB로 연결합니다.</li>
+      <li>나오는 드라이브에 내려받은 <code>.bin</code> 파일을 복사합니다.</li>
+      <li>또는 <code>pyocd flash -t stm32f401re 파일.bin</code></li>
+      <li>부팅 후 약 1.2초는 색 확인 화면이 나옵니다.</li>
+    </ul>
+  </div>
+</main>
+
+<script>
+'use strict';
+
+const MAGIC = [0x41, 0x52, 0x44, 0x55, 0x42, 0x4F, 0x59, 0x31]; // "ARDUBOY1"
+const ROM_SIZE = 32768;
+
+const els = {
+  drop: document.getElementById('drop'),
+  file: document.getElementById('file'),
+  templateFile: document.getElementById('templateFile'),
+  templatePick: document.getElementById('templatePick'),
+  templateStatus: document.getElementById('templateStatus'),
+  status: document.getElementById('status'),
+  download: document.getElementById('download'),
+};
+
+let template = null;
+let lastUrl = null;
+
+function show(text, cls) {
+  els.status.textContent = text;
+  els.status.className = 'status' + (cls ? ' ' + cls : '');
+}
+
+function showTemplate(text, cls) {
+  els.templateStatus.textContent = text;
+  els.templateStatus.className = 'status' + (cls ? ' ' + cls : '');
+}
+
+function useTemplate(bytes) {
+  for (let i = 0; i + MAGIC.length <= bytes.length; i++) {
+    let hit = true;
+    for (let j = 0; j < MAGIC.length; j++) {
+      if (bytes[i + j] !== MAGIC[j]) { hit = false; break; }
+    }
+    if (hit) {
+      if (i + 12 + ROM_SIZE > bytes.length) break;
+      template = bytes;
+      els.templatePick.classList.add('hidden');
+      showTemplate('펌웨어 준비됨 (' + Math.round(bytes.length / 1024) + ' KB)', 'ok');
+      return;
+    }
+  }
+  template = null;
+  showTemplate('이 파일에 ROM 자리가 없습니다.', 'bad');
+}
+
+async function loadTemplate() {
+  try {
+    const res = await fetch('arduboy-template.bin');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    useTemplate(new Uint8Array(await res.arrayBuffer()));
+  } catch (err) {
+    showTemplate('펌웨어를 불러오지 못했습니다.', 'bad');
+    els.templatePick.classList.remove('hidden');
+  }
+}
+
+function fromHex(text) {
+  const rom = new Uint8Array(ROM_SIZE).fill(0xff);
+  let size = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith(':')) continue;
+    const digits = line.slice(1);
+    if (digits.length % 2 || !/^[0-9a-fA-F]*$/.test(digits)) throw new Error('HEX 줄이 잘못되었습니다.');
+    const bytes = new Uint8Array(digits.match(/../g).map((h) => parseInt(h, 16)));
+    if (bytes.length < 5) throw new Error('HEX 줄이 너무 짧습니다.');
+    let sum = 0;
+    for (const b of bytes) sum += b;
+    if (sum & 0xff) throw new Error('HEX 체크섬이 맞지 않습니다.');
+    const count = bytes[0];
+    const addr = (bytes[1] << 8) | bytes[2];
+    const kind = bytes[3];
+    if (kind === 0) {
+      for (let i = 0; i < count; i++) {
+        const a = addr + i;
+        if (a < ROM_SIZE) {
+          rom[a] = bytes[4 + i];
+          if (a + 1 > size) size = a + 1;
+        }
+      }
+    } else if (kind === 1) {
+      break;
+    }
+  }
+  return { rom, size };
+}
+
+function fromArduboy(bytes) {
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+    throw new Error('이 .arduboy는 ZIP 파일입니다. HEX로 내보낸 뒤 넣어 주세요.');
+  }
+  if (bytes.length < 256) throw new Error('.arduboy 파일이 너무 짧습니다.');
+  const size = bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24);
+  if (size <= 0 || size > ROM_SIZE) throw new Error('.arduboy 안의 게임 크기가 이상합니다.');
+  const rom = new Uint8Array(ROM_SIZE).fill(0xff);
+  rom.set(bytes.subarray(256, 256 + size));
+  return { rom, size };
+}
+
+function fromBin(bytes) {
+  if (bytes.length > ROM_SIZE) throw new Error('파일이 32KB보다 큽니다.');
+  const rom = new Uint8Array(ROM_SIZE).fill(0xff);
+  rom.set(bytes);
+  return { rom, size: bytes.length };
+}
+
+function readRom(name, bytes) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.hex')) return fromHex(new TextDecoder().decode(bytes));
+  if (lower.endsWith('.arduboy')) return fromArduboy(bytes);
+  return fromBin(bytes);
+}
+
+function patch(rom) {
+  const fw = template.slice();
+  let at = -1;
+  for (let i = 0; i + MAGIC.length <= fw.length; i++) {
+    let hit = true;
+    for (let j = 0; j < MAGIC.length; j++) {
+      if (fw[i + j] !== MAGIC[j]) { hit = false; break; }
+    }
+    if (hit) { at = i; break; }
+  }
+  if (at < 0) throw new Error('펌웨어 안에서 ROM 자리를 찾지 못했습니다.');
+  const size = rom.size;
+  fw[at + 8] = size & 0xff;
+  fw[at + 9] = (size >> 8) & 0xff;
+  fw[at + 10] = (size >> 16) & 0xff;
+  fw[at + 11] = (size >> 24) & 0xff;
+  fw.set(rom.rom, at + 12);
+  return fw;
+}
+
+function offer(fw, name) {
+  if (lastUrl) URL.revokeObjectURL(lastUrl);
+  lastUrl = URL.createObjectURL(new Blob([fw], { type: 'application/octet-stream' }));
+  els.download.href = lastUrl;
+  els.download.download = name;
+  els.download.classList.remove('hidden');
+}
+
+async function handleFile(file) {
+  els.download.classList.add('hidden');
+  if (!template) {
+    show('먼저 펌웨어를 불러와야 합니다.', 'bad');
+    return;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const rom = readRom(file.name, bytes);
+    if (rom.size === 0) throw new Error('게임 내용이 비어 있습니다.');
+    const fw = patch(rom);
+    const base = file.name.replace(/\.[^.]+$/, '');
+    offer(fw, base + '-meowbit.bin');
+    show(file.name + ' → ' + base + '-meowbit.bin (' + Math.round(rom.size / 1024) + ' KB 게임, 펌웨어 ' + Math.round(fw.length / 1024) + ' KB)', 'ok');
+  } catch (err) {
+    show(err.message, 'bad');
+  }
+}
+
+els.drop.addEventListener('click', () => els.file.click());
+els.file.addEventListener('change', () => {
+  if (els.file.files[0]) handleFile(els.file.files[0]);
+});
+els.templateFile.addEventListener('change', async () => {
+  const f = els.templateFile.files[0];
+  if (f) useTemplate(new Uint8Array(await f.arrayBuffer()));
+});
+
+for (const type of ['dragenter', 'dragover']) {
+  els.drop.addEventListener(type, (e) => {
+    e.preventDefault();
+    els.drop.classList.add('hot');
+  });
+}
+for (const type of ['dragleave', 'drop']) {
+  els.drop.addEventListener(type, (e) => {
+    e.preventDefault();
+    els.drop.classList.remove('hot');
+  });
+}
+els.drop.addEventListener('drop', (e) => {
+  const f = e.dataTransfer.files[0];
+  if (f) handleFile(f);
+});
+
+loadTemplate();
+</script>
+</body>
+</html>

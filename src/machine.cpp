@@ -82,6 +82,9 @@ void Machine::reset() {
   displayOn_ = false; invert_ = false; allOn_ = false;
   spiPending_ = false;
   spiSpsrRead_ = false;
+  speakerEdgeCycle_ = 0;
+  speakerInterval_ = 0;
+  speakerEdges_ = 0;
 }
 
 void Machine::loadImage(const uint8_t* data, size_t len) {
@@ -273,6 +276,16 @@ void Machine::ioWrite(uint8_t a, uint8_t value) {
     case R_WDTCSR:
       mem_[R_WDTCSR] = value;
       return;
+    case R_PORTC:
+      // The speaker is on C.6 (pin 5) and C.7 (pin 13). Keep the time between
+      // the last two edges so the viewer can rebuild the tone.
+      if ((mem_[R_PORTC] ^ value) & 0xC0) {
+        speakerInterval_ = (uint32_t)(cycle_ - speakerEdgeCycle_);
+        speakerEdgeCycle_ = cycle_;
+        speakerEdges_++;
+      }
+      mem_[R_PORTC] = value;
+      return;
     default:
       mem_[a] = value;
       return;
@@ -422,9 +435,9 @@ void Machine::syncTimer0() {
 
   while (ticks--) {
     t0Count_++;
-    if (t0Count_ == 0) tifr |= 0x01;                 // TOV0
-    if (t0Count_ == ocrA) tifr |= 0x02;              // OCF0A
-    if (t0Count_ == ocrB) tifr |= 0x04;              // OCF0B
+    if (t0Count_ == 0) tifr |= 0x01;     // TOV0
+    if (t0Count_ == ocrA) tifr |= 0x02;  // OCF0A
+    if (t0Count_ == ocrB) tifr |= 0x04;  // OCF0B
     if (top != 0xFF && t0Count_ > top) {
       t0Count_ = 0;
       tifr |= 0x01;
@@ -462,12 +475,14 @@ void Machine::syncTimer16(uint16_t& count, uint64_t& base, uint8_t tccrbAddr,
 
   while (ticks--) {
     count++;
+    // Compare matches come first: in CTC mode (top is OCR A) the match and the
+    // wrap happen on the same tick, and Arduino tone() relies on the match.
+    if (count == ocrA) tifr |= 0x02;  // OCFA
+    if (count == ocrB) tifr |= 0x04;  // OCFB
     if (count > top) {
       count = 0;
       tifr |= 0x01;  // TOV
     }
-    if (count == ocrA) tifr |= 0x02;  // OCFA
-    if (count == ocrB) tifr |= 0x04;  // OCFB
   }
   mem_[tifrAddr] = tifr;
   mem_[tcntlAddr] = (uint8_t)count;

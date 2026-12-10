@@ -1,12 +1,18 @@
 // Arduboy emulator firmware for the Meowbit (STM32F401RE + ST7735 160x128).
 //
-// The game ROM is built into the firmware (see tools/embed_rom.py), so no SD
-// card is needed. The 128x64 Arduboy picture is shown centred on the panel.
+// The game ROM sits in the firmware's own flash (see rom_slot.h), so no SD card
+// is needed. The 128x64 Arduboy picture is shown centred on the panel and the
+// game's speaker pin drives the Meowbit buzzer.
 #include <stdint.h>
 #include <string.h>
 
 #include "../src/machine.h"
-#include "rom_data.h"
+#include "rom_slot.h"
+
+// A game is not part of the source tree. tools/patch_rom.py and the page in
+// web/ write one into this slot after the build.
+__attribute__((section(".rom"), used))
+const RomSlot gRomSlot = {{'A', 'R', 'D', 'U', 'B', 'O', 'Y', '1'}, 0, {}};
 
 namespace {
 
@@ -37,6 +43,14 @@ const uint32_t RCC_CFGR = RCC_BASE + 0x08;
 const uint32_t RCC_AHB1ENR = RCC_BASE + 0x30;
 const uint32_t RCC_APB1ENR = RCC_BASE + 0x40;
 
+const uint32_t TIM4_BASE = 0x40000800;
+const uint32_t TIM4_CR1 = TIM4_BASE + 0x00;
+const uint32_t TIM4_CCMR2 = TIM4_BASE + 0x1C;
+const uint32_t TIM4_CCER = TIM4_BASE + 0x20;
+const uint32_t TIM4_PSC = TIM4_BASE + 0x28;
+const uint32_t TIM4_ARR = TIM4_BASE + 0x2C;
+const uint32_t TIM4_CCR3 = TIM4_BASE + 0x3C;
+
 const uint32_t SPI_CR1 = SPI2_BASE + 0x00;
 const uint32_t SPI_SR = SPI2_BASE + 0x08;
 const uint32_t SPI_DR = SPI2_BASE + 0x0C;
@@ -46,6 +60,7 @@ const int PIN_TFT_CS = 12;   // PB12
 const int PIN_TFT_DC = 8;    // PA8
 const int PIN_TFT_RST = 10;  // PB10
 const int PIN_TFT_BL = 3;    // PB3
+const int PIN_BUZZER = 8;    // PB8, TIM4 channel 3 (passive buzzer)
 
 const int BTN_A = 9;      // PB9
 const int BTN_RIGHT = 2;  // PB2
@@ -237,6 +252,47 @@ void tftWindow(int x, int y, int w, int h) {
 }
 
 // ---------------------------------------------------------------------------
+// Buzzer: TIM4 channel 3 on PB8, PWM mode 1. A 1 MHz counter makes the tone
+// period easy to set.
+// ---------------------------------------------------------------------------
+
+void buzzerInit() {
+  setAltFunc(GPIOB, PIN_BUZZER, 2);  // TIM4_CH3
+  setMode(GPIOB, PIN_BUZZER, 2);
+  reg(RCC_APB1ENR) |= 1u << 2;  // TIM4
+  reg(TIM4_PSC) = 84 - 1;       // 84 MHz / 84 = 1 MHz
+  reg(TIM4_ARR) = 1000 - 1;
+  reg(TIM4_CCR3) = 0;                        // silent
+  reg(TIM4_CCMR2) = (6u << 4) | (1u << 3);   // PWM mode 1, preload
+  reg(TIM4_CCER) = 1u << 8;                  // channel 3 output on
+  reg(TIM4_CR1) = 1u;                        // counter on
+}
+
+void buzzerTone(uint32_t freq) {
+  if (freq < 50 || freq > 6000) {
+    reg(TIM4_CCR3) = 0;  // duty 0 = silent
+    return;
+  }
+  uint32_t period = 1000000u / freq;
+  if (period < 8) period = 8;
+  reg(TIM4_ARR) = period - 1;
+  reg(TIM4_CCR3) = period / 2;
+}
+
+// The core only reports the time between the last two edges of the game's
+// speaker pin. A tone that is still toggling is played at that rate. The
+// emulator is slower than real time, so a note lasts longer than on hardware.
+void updateBuzzer(const abe::Machine& machine) {
+  const uint32_t half = machine.speakerInterval();
+  const uint64_t age = machine.cycles() - machine.lastSpeakerEdge();
+  if (half < 10 || half > 160000 || age > 4ull * half) {
+    buzzerTone(0);
+    return;
+  }
+  buzzerTone(8000000u / half);  // 16 MHz / (2 * half period)
+}
+
+// ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
 
@@ -336,14 +392,24 @@ int main() {
 
   spiInit();
   tftInit();
+  buzzerInit();
   cycleCounterInit();
+
+  // Read through a volatile pointer: the slot is all zeros here, and the
+  // compiler would otherwise remove the whole emulator as dead code.
+  const uint32_t romSize = *(const volatile uint32_t*)&gRomSlot.size;
+  const bool hasGame = romSize > 0 && romSize <= (uint32_t)kRomMaxBytes;
 
   drawOrientationTest();
   waitCycles(84u * 1000 * 1200 / 1000);  // about 1.2 s
+  if (!hasGame) {
+    // No game in the slot: keep the colour pattern so the panel is not blank.
+    for (;;) waitCycles(kFrameBudget);
+  }
   fillRect(0, 0, 160, 128, 0x0000);
 
   static abe::Machine machine;
-  machine.setFlash(arduboy_rom, ARDUBOY_ROM_SIZE);
+  machine.setFlash(gRomSlot.data, romSize);
   machine.reset();
 
   const uint32_t kCyclesPerFrame = 266667;  // 16 MHz / 60 fps
@@ -353,6 +419,7 @@ int main() {
     const uint32_t frameStart = nowCycles();
     machine.setButtons(readButtons());
     machine.runCycles(kCyclesPerFrame);
+    updateBuzzer(machine);
     const uint32_t emulated = nowCycles() - frameStart;
 
     // The AVR core cannot always run at 60 fps. When a frame takes too long,
@@ -367,6 +434,7 @@ int main() {
     }
     if (menuPressed()) {  // MENU restarts the game
       machine.reset();
+      buzzerTone(0);
       gLastValid = false;
       waitCycles(kFrameBudget * 10);
     }

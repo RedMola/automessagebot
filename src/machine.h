@@ -54,6 +54,15 @@ class Machine {
   // wait for the end of a screen update before it draws the frame.
   uint32_t oledWrites() const { return oledWrites_; }
 
+  // Piezo speaker. The Arduboy takes sound from pin 5 (C.6) and pin 13 (C.7),
+  // and games make it by toggling those pins. A viewer turns the time between
+  // the last two edges into a tone.
+  uint64_t lastSpeakerEdge() const { return speakerEdgeCycle_; }
+  // Current state of those pins (0x28 = PORTC, bits 6 and 7).
+  bool speakerLevel() const { return (mem_[0x28] & 0xC0) != 0; }
+  uint32_t speakerInterval() const { return speakerInterval_; }
+  uint32_t speakerEdges() const { return speakerEdges_; }
+
   uint8_t* eeprom() { return eeprom_; }
   void loadEeprom(const uint8_t* data, size_t len);
   bool eepromDirty() const { return eepromDirty_; }
@@ -150,6 +159,11 @@ class Machine {
   bool allOn_ = false;
   bool spiPending_ = false;
   bool spiSpsrRead_ = false;
+
+  // ---- speaker ----
+  uint64_t speakerEdgeCycle_;
+  uint32_t speakerInterval_;  // CPU cycles between the last two edges
+  uint32_t speakerEdges_;
 
   // ---- timer state (set in reset) ----
   uint8_t t0Count_ = 0;
